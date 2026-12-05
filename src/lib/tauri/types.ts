@@ -53,8 +53,11 @@ export interface Person {
   conversationTopics: string | null;
   conversationGeneratedAt: number | null;
   createdAt: number;
-  /** "published" (seen on a page) or "pattern" (worked out from the company's addresses) */
-  emailSource: "published" | "pattern" | null;
+  /**
+   * "published" (seen on a page), "pattern" (built from the company's pattern, shown by two or
+   * more colleagues' addresses) or "guess" (the pattern of a single colleague's address)
+   */
+  emailSource: "published" | "pattern" | "guess" | null;
 }
 
 export interface PersonWithCompany extends Person {

@@ -16,8 +16,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::AppHandle;
 
-use super::enrichment::{LeadEnrichment, PersonEnrichment};
-use super::found_people::{finalize_people, FoundPerson};
+use super::enrichment::{clean_email, LeadEnrichment, PersonEnrichment};
+use super::found_people::{
+    apply_pattern, company_pattern, finalize_people, is_shared_mailbox, pattern_confidence,
+    quoted_in, FoundPerson,
+};
 use super::result_parser::{JobMetadata, JobType};
 use super::stream_processor::CompletionContext;
 use crate::db;
@@ -396,6 +399,16 @@ impl CompletionHandler {
                     .map_err(|e| CompletionError::DatabaseError(e.to_string()))?;
                 }
 
+                // Keep the pattern for later email searches, and give it to anyone listed
+                // here before this run
+                share_company_pattern(
+                    tx,
+                    lead_id,
+                    enrichment.as_ref(),
+                    chrono::Utc::now().timestamp(),
+                )
+                .map_err(|e| CompletionError::DatabaseError(e.to_string()))?;
+
                 // Update lead with company profile
                 let now = chrono::Utc::now().timestamp();
                 let rows = tx.execute(
@@ -421,18 +434,83 @@ impl CompletionHandler {
             } => {
                 let person_id = metadata.entity_id;
                 let now = chrono::Utc::now().timestamp();
+                let db_err = |e: rusqlite::Error| CompletionError::DatabaseError(e.to_string());
+                let lead_id: Option<i64> = tx
+                    .query_row(
+                        "SELECT lead_id FROM people WHERE id = ?1",
+                        rusqlite::params![person_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(db_err)?
+                    .flatten();
+
+                // A role's mailbox (CEO.India@, compliance.officer@) found next to this
+                // person's name in a filing is not their address
+                let mut enrichment = enrichment.clone();
+                let mut profile = profile.clone();
+                if let Some(e) = enrichment.as_mut() {
+                    // Only an address read off a page is taken as research wrote it, and only
+                    // when the words it copied from there contain it. One it worked out from
+                    // the pattern is built again below by Closer, from the examples it gave.
+                    let published = e.email_source.as_deref().map(str::trim) != Some("pattern");
+                    if let Some(email) = clean_email(e.email.as_deref()) {
+                        if !published || !quoted_in(&email, e.email_snippet.as_deref()) {
+                            if published {
+                                profile = format!(
+                                    "## Email\n\nNot found\n\n{email} was given, but the text quoted \
+                                     from the page did not contain it, so it was not used.\n"
+                                );
+                            }
+                            e.email = None;
+                            e.email_source = None;
+                        } else {
+                            e.email_source = Some("published".to_string());
+                        }
+                    }
+                    if let Some(email) = clean_email(e.email.as_deref()) {
+                        let colleagues: i64 = match lead_id {
+                            Some(lead_id) => tx
+                                .query_row(
+                                    "SELECT COUNT(*) FROM people WHERE lead_id = ?1",
+                                    rusqlite::params![lead_id],
+                                    |row| row.get(0),
+                                )
+                                .map_err(db_err)?,
+                            None => 1,
+                        };
+                        if is_shared_mailbox(&email, colleagues <= 2) {
+                            e.email = None;
+                            e.email_source = None;
+                            profile = format!(
+                                "## Email\n\nNot found\n\n{email} was found, but it is a shared \
+                                 mailbox for the role or a team, not this person's own address.\n"
+                            );
+                        }
+                    }
+                }
+                let found = enrichment
+                    .as_ref()
+                    .and_then(|e| clean_email(e.email.as_deref()))
+                    .is_some();
+
                 let rows = tx
                     .execute(
                         // The note is a few lines. A full profile from an earlier version of
-                        // Closer is worth more than that, so it stays.
+                        // Closer is worth more than that, so it stays; so does the note for an
+                        // email already on file when this search found none.
                         "UPDATE people SET research_status = ?1,
-                            person_profile = CASE WHEN LENGTH(COALESCE(person_profile, '')) > 1000
-                                                  THEN person_profile ELSE ?2 END,
+                            person_profile = CASE
+                                WHEN LENGTH(COALESCE(person_profile, '')) > 1000 THEN person_profile
+                                WHEN ?5 = 0 AND NULLIF(TRIM(email), '') IS NOT NULL
+                                     AND NULLIF(TRIM(person_profile), '') IS NOT NULL
+                                    THEN person_profile
+                                ELSE ?2 END,
                             researched_at = ?3
                      WHERE id = ?4",
-                        rusqlite::params!["completed", profile, now, person_id],
+                        rusqlite::params!["completed", profile, now, person_id, found],
                     )
-                    .map_err(|e| CompletionError::DatabaseError(e.to_string()))?;
+                    .map_err(db_err)?;
                 if rows == 0 {
                     return Err(CompletionError::ValidationError(format!(
                         "Person {} no longer exists; research output discarded",
@@ -441,9 +519,17 @@ impl CompletionHandler {
                 }
 
                 // Apply enrichment data if available (only updates NULL fields)
-                if let Some(e) = enrichment {
-                    db::enrich_person(tx, person_id, e)
-                        .map_err(|e| CompletionError::DatabaseError(e.to_string()))?;
+                if let Some(e) = enrichment.as_ref() {
+                    db::enrich_person(tx, person_id, e).map_err(db_err)?;
+                }
+
+                // What one search learned about the company's addresses serves everyone
+                // there still missing one, including searches running alongside this one
+                if let Some(lead_id) = lead_id {
+                    let reported = enrichment
+                        .as_ref()
+                        .and_then(PersonEnrichment::reported_pattern);
+                    share_company_pattern(tx, lead_id, reported.as_ref(), now).map_err(db_err)?;
                 }
             }
             ParsedOutput::Scoring { score_data } => {
@@ -698,6 +784,10 @@ impl CompletionHandler {
                             metadata.entity_id,
                             person.lead_id,
                         );
+                        // Colleagues may have been given an email from the company's pattern
+                        if let Some(lead_id) = person.lead_id {
+                            events::emit_people_bulk_created(&self.app_handle, lead_id);
+                        }
                     }
                 }
             }
@@ -790,20 +880,29 @@ fn store_found_people(
             .optional()?;
 
         if let Some(id) = existing_id {
-            // ?1 fills the email only when the person had none; the source, note and
-            // "completed" follow that same condition so they always describe this email
+            // ?1 fills the email when the person had none, or replaces one built from the
+            // pattern with an address seen published; the source, note and "completed" follow
+            // that same condition so they always describe this email
             conn.execute(
                 "UPDATE people SET
-                    email_source = CASE WHEN NULLIF(TRIM(email), '') IS NULL AND ?1 IS NOT NULL
+                    email_source = CASE WHEN ?1 IS NOT NULL AND (NULLIF(TRIM(email), '') IS NULL
+                                 OR (email_source IN ('pattern', 'guess') AND ?7 = 'published'))
                                         THEN ?7 ELSE email_source END,
-                    person_profile = CASE WHEN NULLIF(TRIM(email), '') IS NULL AND ?1 IS NOT NULL
-                                          THEN COALESCE(person_profile, ?8) ELSE person_profile END,
-                    research_status = CASE WHEN NULLIF(TRIM(email), '') IS NULL AND ?1 IS NOT NULL
+                    person_profile = CASE WHEN ?1 IS NOT NULL AND (NULLIF(TRIM(email), '') IS NULL
+                                 OR (email_source IN ('pattern', 'guess') AND ?7 = 'published'))
+                                          THEN CASE WHEN NULLIF(TRIM(email), '') IS NULL
+                                                    THEN COALESCE(person_profile, ?8) ELSE ?8 END
+                                          ELSE person_profile END,
+                    research_status = CASE WHEN ?1 IS NOT NULL AND (NULLIF(TRIM(email), '') IS NULL
+                                 OR (email_source IN ('pattern', 'guess') AND ?7 = 'published'))
                                                 AND COALESCE(research_status, 'pending') IN ('pending', 'failed')
                                            THEN 'completed' ELSE research_status END,
-                    researched_at = CASE WHEN NULLIF(TRIM(email), '') IS NULL AND ?1 IS NOT NULL
+                    researched_at = CASE WHEN ?1 IS NOT NULL AND (NULLIF(TRIM(email), '') IS NULL
+                                 OR (email_source IN ('pattern', 'guess') AND ?7 = 'published'))
                                          THEN COALESCE(researched_at, ?9) ELSE researched_at END,
-                    email = COALESCE(NULLIF(TRIM(email), ''), ?1),
+                    email = CASE WHEN ?1 IS NOT NULL AND (NULLIF(TRIM(email), '') IS NULL
+                                 OR (email_source IN ('pattern', 'guess') AND ?7 = 'published'))
+                                 THEN ?1 ELSE email END,
                     title = COALESCE(title, ?2),
                     linkedin_url = COALESCE(linkedin_url, ?3),
                     management_level = COALESCE(management_level, ?4),
@@ -851,6 +950,120 @@ fn store_found_people(
     Ok(())
 }
 
+/// Works out the company's email pattern from what is known: the addresses of people there
+/// that research saw published, then the pattern a research run just reported with its
+/// examples, then the one kept from before. When there is one, it is kept on the lead and
+/// applied to everyone there still without an email. Returns the people given one.
+fn share_company_pattern(
+    conn: &rusqlite::Connection,
+    lead_id: i64,
+    reported: Option<&LeadEnrichment>,
+    now: i64,
+) -> rusqlite::Result<Vec<i64>> {
+    let website: Option<String> = conn
+        .query_row(
+            "SELECT website FROM leads WHERE id = ?1",
+            rusqlite::params![lead_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let site_domain = website.as_deref().and_then(website_domain);
+
+    let mut stmt = conn.prepare(
+        "SELECT id, first_name, last_name, NULLIF(TRIM(email), ''), email_source
+         FROM people WHERE lead_id = ?1 ORDER BY id",
+    )?;
+    let rows = stmt
+        .query_map(rusqlite::params![lead_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    let ids: Vec<i64> = rows.iter().map(|row| row.0).collect();
+    let mut people: Vec<FoundPerson> = rows
+        .into_iter()
+        .map(|(_, first_name, last_name, email, source)| {
+            let email = email.and_then(|email| clean_email(Some(&email)));
+            // Only an address research saw published is evidence of the pattern
+            let email_source = match (email.as_ref(), source.as_deref()) {
+                (None, _) => None,
+                (Some(_), Some("published")) => Some("published"),
+                (Some(_), Some("pattern")) => Some("pattern"),
+                (Some(_), Some("guess")) => Some("guess"),
+                (Some(_), _) => Some("on file"),
+            };
+            FoundPerson {
+                first_name,
+                last_name,
+                title: None,
+                linkedin_url: None,
+                management_level: None,
+                year_joined: None,
+                email,
+                email_source,
+                email_evidence: None,
+            }
+        })
+        .collect();
+
+    let kept =
+        db::get_lead_email_pattern(conn, lead_id)?.map(|(pattern, examples)| LeadEnrichment {
+            email_pattern: Some(pattern),
+            email_examples: Some(examples),
+            ..LeadEnrichment::default()
+        });
+    let site = site_domain.as_deref();
+    let Some((pattern, domain, examples)) =
+        company_pattern(&people, reported.or(kept.as_ref()), site)
+    else {
+        return Ok(Vec::new());
+    };
+    db::set_lead_email_pattern(conn, lead_id, pattern, &examples)?;
+
+    // A guess from one example is built again once two examples agree on the pattern
+    let confidence = pattern_confidence(&examples);
+    if confidence == "pattern" {
+        for person in people
+            .iter_mut()
+            .filter(|p| p.email_source == Some("guess"))
+        {
+            person.email = None;
+            person.email_source = None;
+        }
+    }
+    let before: Vec<bool> = people.iter().map(|p| p.email.is_some()).collect();
+    apply_pattern(&mut people, pattern, &domain, &examples);
+    let mut given = Vec::new();
+    for ((id, person), had_email) in ids.iter().zip(&people).zip(before) {
+        let Some(email) = person.email.as_deref().filter(|_| !had_email) else {
+            continue;
+        };
+        let note = email_note(email, Some(confidence), person.email_evidence.as_deref());
+        let changed = conn.execute(
+            "UPDATE people SET email = ?1, email_source = ?5,
+                person_profile = CASE WHEN LENGTH(COALESCE(person_profile, '')) > 1000
+                                      THEN person_profile ELSE ?2 END,
+                research_status = CASE WHEN COALESCE(research_status, 'pending')
+                                            IN ('pending', 'failed', 'completed')
+                                       THEN 'completed' ELSE research_status END,
+                researched_at = COALESCE(researched_at, ?3)
+             WHERE id = ?4 AND (NULLIF(TRIM(email), '') IS NULL OR email_source = 'guess')",
+            rusqlite::params![email, note, now, id, confidence],
+        )?;
+        if changed > 0 {
+            given.push(*id);
+        }
+    }
+    Ok(given)
+}
+
 /// What a person's page says about an email that company research found
 fn email_note(email: &str, source: Option<&str>, evidence: Option<&str>) -> String {
     let evidence = evidence.map(str::trim).filter(|text| !text.is_empty());
@@ -859,6 +1072,13 @@ fn email_note(email: &str, source: Option<&str>, evidence: Option<&str>) -> Stri
             format!("From the company's pattern, not seen published. Based on: {evidence}")
         }
         (Some("pattern"), None) => "From the company's pattern, not seen published.".to_string(),
+        (Some("guess"), Some(evidence)) => format!(
+            "A guess from the company's pattern, seen in only one colleague's address, so it may \
+             bounce. Based on: {evidence}"
+        ),
+        (Some("guess"), None) => {
+            "A guess from the company's pattern, seen in only one colleague's address.".to_string()
+        }
         (_, Some(evidence)) => format!("Published: {evidence}"),
         (_, None) => "Found during company research.".to_string(),
     };
@@ -876,7 +1096,7 @@ fn website_domain(website: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{email_note, store_found_people, website_domain};
+    use super::{email_note, share_company_pattern, store_found_people, website_domain};
     use crate::jobs::found_people::finalize_people;
     use rusqlite::Connection;
     use serde_json::json;
@@ -911,10 +1131,10 @@ mod tests {
         .unwrap();
 
         let people = [
-            json!({"firstName": "Kizzy", "lastName": "Lewis", "title": "HR", "email": "klewis@acme.org", "emailSource": "published", "emailEvidence": "https://acme.org/team"}),
+            json!({"firstName": "Kizzy", "lastName": "Lewis", "title": "HR", "email": "klewis@acme.org", "emailSnippet": "Contact: klewis@acme.org", "emailSource": "published", "emailEvidence": "https://acme.org/team"}),
             json!({"firstName": "Michael", "lastName": "Lucas"}),
             json!({"firstName": "Jo", "lastName": "Williams-Neal"}),
-            json!({"firstName": "Uma", "lastName": "Typed", "email": "utyped@acme.org", "emailSource": "published", "title": "CEO"}),
+            json!({"firstName": "Uma", "lastName": "Typed", "email": "utyped@acme.org", "emailSnippet": "Contact: utyped@acme.org", "emailSource": "published", "title": "CEO"}),
             json!({"firstName": "Old", "lastName": "Timer"}),
         ];
         store_found_people(
@@ -1021,5 +1241,99 @@ mod tests {
             Some("shop.acme.co.uk")
         );
         assert_eq!(website_domain("  "), None);
+    }
+
+    #[test]
+    fn one_search_finding_the_pattern_gives_it_to_the_rest_of_the_company() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::init_schema(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO leads (id, company_name, website, created_at)
+                VALUES (3, 'Newfold Digital', 'https://www.newfold.com', 1);
+             INSERT INTO people (lead_id, first_name, last_name, email, email_source, person_profile, research_status, user_status, created_at) VALUES
+                (3, 'Sharon', 'Rowlands', NULL, NULL, NULL, 'in_progress', 'new', 1),
+                (3, 'David', 'Eblen', NULL, NULL, '## Email\n\nNot found', 'completed', 'new', 1),
+                (3, 'Jesu', 'Joseph', NULL, NULL, NULL, 'pending', 'new', 1),
+                (3, 'Sarah', 'Hartline Morrison', NULL, NULL, NULL, 'pending', 'new', 1),
+                (3, 'Uma', 'Typed', 'uma@own.com', NULL, NULL, 'pending', 'new', 1);",
+        )
+        .unwrap();
+
+        // Nothing known yet: nothing is guessed
+        assert!(share_company_pattern(&conn, 3, None, 50)
+            .unwrap()
+            .is_empty());
+
+        // Sharon's search reported the pattern with a real colleague's address
+        let reported: crate::jobs::enrichment::PersonEnrichment = serde_json::from_str(
+            r#"{"email": "sharon.rowlands@newfold.com", "emailSource": "pattern",
+                "emailPattern": "first.last", "emailExamples": ["Nicole.Cassis@newfold.com"]}"#,
+        )
+        .unwrap();
+        let given =
+            share_company_pattern(&conn, 3, reported.reported_pattern().as_ref(), 100).unwrap();
+        assert_eq!(given.len(), 3);
+        assert_eq!(
+            row(&conn, "David"),
+            (
+                Some("david.eblen@newfold.com".into()),
+                // One colleague's address: a guess
+                Some("guess".into()),
+                "completed".into(),
+                true
+            )
+        );
+        assert_eq!(
+            row(&conn, "Jesu").0.as_deref(),
+            Some("jesu.joseph@newfold.com")
+        );
+        // Still searching: gets the address, keeps its status for the search to finish
+        assert_eq!(row(&conn, "Sharon").2, "in_progress");
+        // A name we can't safely build from, and the user's own address, are left alone
+        assert_eq!(row(&conn, "Sarah").0, None);
+        assert_eq!(row(&conn, "Uma").0.as_deref(), Some("uma@own.com"));
+
+        // Kept on the company for the next search
+        assert_eq!(
+            crate::db::get_lead_email_pattern(&conn, 3).unwrap(),
+            Some((
+                "first.last".into(),
+                vec!["nicole.cassis@newfold.com".into()]
+            ))
+        );
+
+        // A second named colleague agreeing makes the guesses likely
+        let two: crate::jobs::enrichment::PersonEnrichment = serde_json::from_str(
+            r#"{"emailPattern": "first.last", "emailExamples": [
+                {"name": "Nicole Cassis", "email": "nicole.cassis@newfold.com"},
+                {"name": "Anamika Dey", "email": "anamika.dey@newfold.com"}]}"#,
+        )
+        .unwrap();
+        share_company_pattern(&conn, 3, two.reported_pattern().as_ref(), 150).unwrap();
+        assert_eq!(
+            row(&conn, "David").0.as_deref(),
+            Some("david.eblen@newfold.com")
+        );
+        assert_eq!(row(&conn, "David").1.as_deref(), Some("pattern"));
+
+        // A published address found later replaces the one built from the pattern
+        let published: crate::jobs::enrichment::PersonEnrichment =
+            serde_json::from_str(r#"{"email": "jjoseph@newfold.com", "emailSource": "published"}"#)
+                .unwrap();
+        let jesu: i64 = conn
+            .query_row("SELECT id FROM people WHERE first_name = 'Jesu'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        crate::db::enrich_person(&&conn, jesu, &published).unwrap();
+        assert_eq!(row(&conn, "Jesu").0.as_deref(), Some("jjoseph@newfold.com"));
+        // but never the user's own
+        let uma: i64 = conn
+            .query_row("SELECT id FROM people WHERE first_name = 'Uma'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        crate::db::enrich_person(&&conn, uma, &published).unwrap();
+        assert_eq!(row(&conn, "Uma").0.as_deref(), Some("uma@own.com"));
     }
 }

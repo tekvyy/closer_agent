@@ -63,7 +63,9 @@ pub(crate) fn init_schema(conn: &Connection) -> SqliteResult<()> {
             user_status TEXT DEFAULT 'new',
             created_at INTEGER NOT NULL,
             company_profile TEXT,
-            notes TEXT
+            notes TEXT,
+            email_pattern TEXT,
+            email_examples TEXT
         );
 
         CREATE TABLE IF NOT EXISTS people (
@@ -232,6 +234,14 @@ fn run_migrations(conn: &Connection) -> SqliteResult<()> {
         conn.execute("ALTER TABLE leads ADD COLUMN notes TEXT", [])?;
     }
 
+    // The company's email pattern, kept so that every email search there can use it
+    if !column_exists(conn, "leads", "email_pattern") {
+        conn.execute("ALTER TABLE leads ADD COLUMN email_pattern TEXT", [])?;
+    }
+    if !column_exists(conn, "leads", "email_examples") {
+        conn.execute("ALTER TABLE leads ADD COLUMN email_examples TEXT", [])?;
+    }
+
     // Databases from before autopilot; new ones get the column from CREATE TABLE
     if column_exists(conn, "settings", "id") && !column_exists(conn, "settings", "auto_research") {
         conn.execute(
@@ -323,6 +333,42 @@ fn run_migrations(conn: &Connection) -> SqliteResult<()> {
         conn.execute("ALTER TABLE people ADD COLUMN email_source TEXT", [])?;
     }
 
+    if column_exists(conn, "people", "email_source") {
+        clear_role_mailboxes(conn)?;
+    }
+
+    Ok(())
+}
+
+/// Research used to give a named person the role's mailbox it found next to their name in a
+/// filing (CEO.India@, compliance.officer@). Those addresses are taken back so the person can
+/// be searched for again. Only addresses research found are touched, never one typed in.
+fn clear_role_mailboxes(conn: &Connection) -> SqliteResult<()> {
+    let rows: Vec<(i64, String, i64)> = conn
+        .prepare(
+            "SELECT p.id, p.email,
+                    (SELECT COUNT(*) FROM people o WHERE o.lead_id = p.lead_id)
+             FROM people p
+             WHERE p.email_source IN ('published', 'pattern', 'guess') AND NULLIF(TRIM(p.email), '') IS NOT NULL",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<SqliteResult<_>>()?;
+    for (id, email, colleagues) in rows {
+        if crate::jobs::found_people::is_shared_mailbox(&email, colleagues <= 2) {
+            conn.execute(
+                "UPDATE people SET email = NULL, email_source = NULL, research_status = 'pending',
+                    person_profile = ?2
+                 WHERE id = ?1",
+                rusqlite::params![
+                    id,
+                    format!(
+                        "## Email\n\nNot found\n\n{email} was found, but it is a shared mailbox \
+                         for the role or a team, not this person's own address.\n"
+                    )
+                ],
+            )?;
+        }
+    }
     Ok(())
 }
 

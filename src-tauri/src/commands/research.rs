@@ -228,7 +228,7 @@ pub async fn queue_person_research(
     };
 
     // Person research only looks for an email, so there's nothing to do when we have one
-    if custom_prompt.is_none() && has_email(&person) {
+    if custom_prompt.is_none() && has_email(&person) && !has_built_email(&person) {
         let conn = state.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
             "UPDATE people SET research_status = 'completed',
@@ -266,9 +266,21 @@ pub async fn queue_person_research(
     // Emit event so frontend updates immediately
     emit_person_updated(&app, person_id, person.lead_id);
 
-    let company_overview = {
+    let (company_overview, known_addresses) = {
         let conn = state.conn.lock().map_err(|e| e.to_string())?;
-        db::get_prompt_by_type(&conn, "company_overview").map_err(|e| e.to_string())?
+        let overview =
+            db::get_prompt_by_type(&conn, "company_overview").map_err(|e| e.to_string())?;
+        let known = match person.lead_id {
+            Some(lead_id) => {
+                let pattern =
+                    db::get_lead_email_pattern(&conn, lead_id).map_err(|e| e.to_string())?;
+                let colleagues = db::published_colleague_emails(&conn, lead_id, person_id)
+                    .map_err(|e| e.to_string())?;
+                known_addresses_section(pattern.as_ref(), &colleagues)
+            }
+            None => None,
+        };
+        (overview, known)
     };
 
     // Set up output directory
@@ -295,6 +307,7 @@ pub async fn queue_person_research(
         custom_prompt.as_deref(),
         &person,
         lead.as_ref(),
+        known_addresses.as_deref(),
         &profile_path,
         &enrichment_path,
         company_overview.as_ref().map(|p| p.content.as_str()),
@@ -453,30 +466,36 @@ and board pages first. Only include people you found evidence for who still work
 
 1. While on the website, note every email address published at the organisation's domain
    (team, staff, contact, press and footer pages, and linked PDFs).
-2. Run one web search for the domain with the "@" sign (for example "@company.org") to see
-   more published addresses.
+2. Run one web search for the domain in quotes with filetype:pdf (for example "company.org"
+   filetype:pdf; search engines ignore the "@" sign) to see more published addresses. For an
+   Indian listed company, its annual report, BRSR report and key managerial personnel contact
+   filing; for a US public company, SEC EDGAR full-text search and press release media
+   contacts. An email-format site's "first.last 85%" and a PR agency's address are not
+   evidence of the pattern.
 3. From the addresses of real named people, work out the organisation's email pattern
-   (for example jane.doe@, jdoe@ or jane@).
-4. For each person from step 1: use their published address if you saw one ("published").
-   Otherwise, if you found the pattern from at least one real published personal address at
-   that domain, apply it to their name ("pattern"). Otherwise run at most one search for that
-   person's name with the domain, and if nothing turns up, leave the email out.
+   (for example jane.doe@, jdoe@ or jane@) and report it with those people's names and
+   addresses (emailPattern and emailExamples below). Two examples that agree are much better
+   than one.
+4. For each person from step 1: give their address only if you saw it published, with the
+   words around it copied exactly from the page (emailSnippet). Do not build anyone's address
+   from the pattern yourself: Closer does that from the examples you report. If you have no
+   pattern yet, run at most one search for that person's name with the domain.
 5. A shared mailbox (info@, hello@, contact@, membership@ and the like) is not a person's
-   address: never give it as someone's email. The one exception is an organisation of one or
-   two people, where the contact address on their own website counts as the owner's
-   ("published").
-6. Never invent an address or use a pattern you saw no evidence for. No email is better than
-   a wrong one."#;
+   address: never give it as someone's email. Nor is a role's mailbox that a filing lists next
+   to a name (CEO.India@, cfo@, md@, cs@, compliance.officer@, investor.relations@). The one
+   exception is an organisation of one or two people, where the contact address on their own
+   website counts as the owner's.
+6. Never invent an address. No email is better than a wrong one."#;
 
 const PEOPLE_JSON_SCHEMA: &str = r#"
 An array of objects (an empty array if you found nobody reliable):
 - firstName (string)
 - lastName (string)
 - title (string)
-- email (string, optional)
-- emailSource (string, required with email): "published" or "pattern"
-- emailEvidence (string, required with email): for "published", the page where you saw it;
-  for "pattern", the real address or addresses that showed the pattern
+- email (string, optional): only an address you saw published for this person
+- emailSnippet (string, required with email): up to 300 characters copied exactly from the
+  page or search result, containing the address
+- emailEvidence (string, required with email): the URL where you saw it
 - linkedinUrl (string, optional, only if you came across it)
 - managementLevel (string, optional): one of C-Level, VP, Director, Manager, IC"#;
 
@@ -493,13 +512,17 @@ const LEAD_ENRICHMENT_SCHEMA: &str = r#"Only the fields you found reliable data 
   "state": "California",
   "country": "United States",
   "emailPattern": "first.last",
-  "emailExamples": ["jane.doe@company.com", "sam.lee@company.com"]
+  "emailExamples": [
+    {"name": "Jane Doe", "email": "jane.doe@company.com"},
+    {"name": "Sam Lee", "email": "sam.lee@company.com"}
+  ]
 }
 ```
 emailPattern is how the organisation builds addresses from names, one of: first.last, first_last,
-firstlast, flast, f.last, first, firstl, last. Give it only with emailExamples: the real published
-addresses of named people (anyone at the organisation, not only the people above) that show it.
-Leave both out if you saw no personal address or the addresses don't share one pattern."#;
+firstlast, flast, f.last, first, firstl, last, last.first, first.l, f_last, lastf. Give it only
+with emailExamples: the names and real published addresses of people at the organisation
+(anyone there, not only the people above) that show it. Leave both out if you saw no personal
+address or the addresses don't share one pattern."#;
 
 const COMPANY_SUMMARY: &str = "At most 120 words: what the organisation does, who it serves, its size and location, the \
 email pattern you found (or that no personal address was published), and its general contact address.";
@@ -510,37 +533,69 @@ const FIND_EMAIL_TASK: &str = r#"# Task: find this person's email address
 The only result we need is this person's work email address. Keep the work small: use at most
 eight searches or page visits, and stop as soon as you have the address. Do not write a profile.
 
-1. Look for it published. Search for their name with the company's domain and the "@" sign
-   (for example "Jane Doe" "@company.com"). Check the company website's team, staff, contact
-   and press pages, then their own website, speaker or author pages, and PDFs such as reports.
-2. If their own address isn't published, work out the company's email pattern from other real
-   people's addresses published at the same domain (for example jane.doe@, jdoe@ or jane@) and
-   apply it to this person. Only do this when you found at least one real published personal
-   address at that domain showing the pattern. For a business of one or two people, the contact
-   address on their own website counts (info@ or hello@ included).
-3. Never invent an address or use a pattern you saw no evidence for. "Not found" is better than
-   a wrong address."#;
+1. Look for it published. Search engines ignore the "@" sign, so search their name with the
+   domain in quotes (for example "Jane Doe" "company.com"), and once more with filetype:pdf.
+   Read search result snippets before opening pages: they often show the address already. Open
+   a page only when the snippet is cut off or doesn't make clear whose address it is; when a
+   page won't load, try another copy of the same document. The best sources by company type:
+   - Indian listed company: annual report, BRSR report, AGM notice and the stock exchange
+     filing of key managerial personnel's contact details (snippets and the company's own
+     copy work when NSE/BSE pages won't load)
+   - US public company: SEC EDGAR full-text search (efts.sec.gov/LATEST/search-index?q=)
+     for the domain, and press releases (the media contact at the end)
+   - Engineers: a GitHub commit of theirs, with .patch added to its URL, shows the author's
+     address on the "From:" line (not a users.noreply.github.com one)
+   Their own website, speaker and author pages, and the company's team, contact and press
+   pages count too.
+2. Whether or not you find theirs, note the company's email pattern. When "Addresses already
+   found at this company" are listed below, the pattern is known: don't search for more
+   examples. Otherwise look for other real people's addresses published at the same domain
+   (press release media contacts, filings, event and university PDFs, the searches above) and
+   report the pattern with those people's names and addresses. Two examples that agree are much
+   better than one. Not evidence of the pattern: an email-format site (RocketReach, LeadIQ,
+   Hunter, ContactOut) saying "first.last 85%", a PR agency's contact at its own domain, and
+   addresses at another company's domain. Big companies often have more than one domain
+   (airtel.com and airtel.in, a group or brand domain): use the one the examples are at.
+3. Do not build this person's address from the pattern yourself. Closer builds it from the
+   examples you report and checks them against their names.
+4. A mailbox for a role or a team is not this person's address, even when a filing lists it
+   next to their name: CEO.India@, cfo@, md@, cs@, compliance.officer@, investor.relations@,
+   ir@, info@, press@. For a business of one or two people, the contact address on their own
+   website counts as the owner's (info@ or hello@ included).
+5. Never invent an address. "Not found" is better than a wrong address."#;
 
-const PERSON_ENRICHMENT_SCHEMA: &str = r#"Only when you found the address:
-```json
+const PERSON_ENRICHMENT_SCHEMA: &str = r#"```json
 {
-  "email": "name@company.com",
-  "emailSource": "published"
+  "email": "jane.doe@company.com",
+  "emailSnippet": "Media contact: Jane Doe, jane.doe@company.com, +1 555 0100",
+  "emailEvidence": "https://company.com/news/2026-launch",
+  "emailPattern": "first.last",
+  "emailExamples": [{"name": "Sam Lee", "email": "sam.lee@company.com"}]
 }
 ```
-emailSource is "published" (you saw this exact address on a page) or "pattern" (worked out from
-the company's other addresses). You may also add "title" and "linkedinUrl" if you came across
-them and they were missing above. Write {} if you found no address."#;
+Give email only for an address you saw published for this person, with emailSnippet: up to 300
+characters copied exactly from the page or search result, containing the address, and
+emailEvidence: its URL. Give emailPattern whenever you found the company's pattern, one of:
+first.last, first_last, firstlast, flast, f.last, first, firstl, last, last.first, first.l,
+f_last, lastf, with emailExamples: the names and real published addresses of other people there
+that show it. You may also add "title" and "linkedinUrl" if you came across them and they were
+missing above. Write {} if you found nothing."#;
 
 const PERSON_EMAIL_NOTE: &str = "Start with an \"## Email\" heading, then the address (or \"Not found\"), then one line on how \
-you know it: \"Published\" with the page where you saw it, or \"From the company's pattern\" with the \
-example addresses. If not found, list what you searched. Nothing else.";
+you know it: \"Published\" with the page where you saw it. If not found, give the company's pattern \
+and its examples if you found it, and list what you searched. Nothing else.";
 
 fn has_email(person: &db::Person) -> bool {
     person
         .email
         .as_deref()
         .is_some_and(|email| !email.trim().is_empty())
+}
+
+/// An email worked out from the company's pattern rather than seen: a search can still find
+/// the person's real address, which replaces it
+fn has_built_email(person: &db::Person) -> bool {
+    has_email(person) && matches!(person.email_source.as_deref(), Some("pattern" | "guess"))
 }
 
 fn push_about_us(prompt: &mut String, company_overview: Option<&str>) {
@@ -599,10 +654,37 @@ fn build_research_prompt(
     full_prompt
 }
 
+/// What is already known about how a company writes its addresses, for the email search of
+/// one more person there: the pattern found before and colleagues' published addresses.
+fn known_addresses_section(
+    pattern: Option<&(String, Vec<String>)>,
+    colleagues: &[(String, String)],
+) -> Option<String> {
+    if pattern.is_none() && colleagues.is_empty() {
+        return None;
+    }
+    let mut text = String::from("\n# Addresses already found at this company\n\n");
+    for (name, email) in colleagues.iter().take(8) {
+        text.push_str(&format!("- {name}: {email} (published)\n"));
+    }
+    if let Some((pattern, examples)) = pattern {
+        text.push_str(&format!(
+            "\nThe company's email pattern is {pattern}, shown by: {}\n",
+            examples.join(", ")
+        ));
+    }
+    text.push_str(
+        "\nCloser builds this person's address from the pattern, so only look for their own \
+         published address (it is worth more), and stop after three searches if there is none.\n",
+    );
+    Some(text)
+}
+
 fn build_person_research_prompt(
     custom_task: Option<&str>,
     person: &db::Person,
     lead: Option<&db::Lead>,
+    known_addresses: Option<&str>,
     profile_path: &std::path::Path,
     enrichment_path: &std::path::Path,
     company_overview: Option<&str>,
@@ -621,8 +703,13 @@ fn build_person_research_prompt(
     }
     if has_email(person) {
         full_prompt.push_str(&format!(
-            "Email on file: {}\n",
-            person.email.as_deref().unwrap_or_default().trim()
+            "Email on file: {}{}\n",
+            person.email.as_deref().unwrap_or_default().trim(),
+            if has_built_email(person) {
+                " (built from the company's pattern, not seen published: look for their own)"
+            } else {
+                ""
+            }
         ));
     }
     if let Some(linkedin) = &person.linkedin_url {
@@ -634,6 +721,9 @@ fn build_person_research_prompt(
         if let Some(website) = &l.website {
             full_prompt.push_str(&format!("Company website: {}\n", website));
         }
+    }
+    if let Some(known) = known_addresses {
+        full_prompt.push_str(known);
     }
 
     full_prompt.push_str(&format!(
@@ -1510,6 +1600,7 @@ mod tests {
             None,
             &person(email),
             None,
+            None,
             Path::new("p.md"),
             Path::new("e.json"),
             None,
@@ -1541,12 +1632,41 @@ mod tests {
     }
 
     #[test]
+    fn email_search_is_told_what_colleagues_addresses_show() {
+        assert_eq!(known_addresses_section(None, &[]), None);
+        let pattern = (
+            "first.last".to_string(),
+            vec!["nicole.cassis@newfold.com".to_string()],
+        );
+        let colleagues = [(
+            "Gopal Vittal".to_string(),
+            "gopal.vittal@newfold.com".to_string(),
+        )];
+        let known = known_addresses_section(Some(&pattern), &colleagues).unwrap();
+        assert!(known.contains("- Gopal Vittal: gopal.vittal@newfold.com (published)"));
+        assert!(known.contains("pattern is first.last, shown by: nicole.cassis@newfold.com"));
+
+        let prompt = build_person_research_prompt(
+            None,
+            &person(None),
+            None,
+            Some(&known),
+            Path::new("p.md"),
+            Path::new("e.json"),
+            None,
+        );
+        let section = prompt.find("# Addresses already found").unwrap();
+        assert!(section < prompt.find("# Output Files").unwrap());
+        assert!(prompt.contains("emailPattern"));
+    }
+
+    #[test]
     fn person_research_only_looks_for_the_email() {
         for missing in [None, Some(""), Some("  ")] {
             let prompt = prompt_for(missing);
             assert!(prompt.contains("# Task: find this person's email address"));
             assert!(prompt.contains("Do not write a profile"));
-            assert!(prompt.contains("\"emailSource\""));
+            assert!(prompt.contains("\"emailSnippet\""));
             assert!(!prompt.contains("Email on file"));
         }
     }
@@ -1570,7 +1690,8 @@ mod tests {
         );
         assert!(prompt.starts_with("# About us\n\nWe coach nonprofit leaders."));
         assert!(prompt.contains("Website: https://acmerelief.org"));
-        assert!(prompt.contains("emailSource"));
+        assert!(prompt.contains("emailSnippet"));
+        assert!(prompt.contains("Do not build anyone's address"));
         assert!(prompt.contains("Write the people JSON to: people.json"));
         assert!(prompt.contains("At most 120 words"));
         // The old report sections cost most of the tokens and weren't used

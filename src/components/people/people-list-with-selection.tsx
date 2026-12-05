@@ -35,7 +35,7 @@ type PersonWithCompany = {
   lastName: string;
   title: string | null;
   email: string | null;
-  emailSource: "published" | "pattern" | null;
+  emailSource: "published" | "pattern" | "guess" | null;
   linkedinUrl: string | null;
   leadId: number | null;
   companyName: string | null;
@@ -210,28 +210,37 @@ function EmailCell({
   researchStatus,
 }: {
   email: string | null;
-  emailSource: "published" | "pattern" | null;
+  emailSource: "published" | "pattern" | "guess" | null;
   researchStatus: string | null;
 }) {
   const cell = "w-60 shrink-0 flex items-center gap-1.5 text-xs";
   if (email) {
-    const isPattern = emailSource === "pattern";
+    const built = emailSource === "pattern" || emailSource === "guess";
+    const isGuess = emailSource === "guess";
     return (
       <div
         title={
-          isPattern
-            ? `${email}\nWorked out from how this company writes its addresses, not seen published. It may bounce.`
-            : email
+          isGuess
+            ? `${email}\nA guess: built from the company's pattern, seen in only one colleague's address. Check it before sending.`
+            : built
+              ? `${email}\nBuilt from how this company writes its addresses (shown by two or more colleagues), not seen published. It may bounce.`
+              : email
         }
         className={`${cell} text-foreground select-text`}
       >
         <IconMail
-          className={`size-3.5 shrink-0 ${isPattern ? "text-amber-500" : "text-green-500"}`}
+          className={`size-3.5 shrink-0 ${
+            isGuess ? "text-orange-500" : built ? "text-amber-500" : "text-green-500"
+          }`}
         />
         <span className="truncate">{email}</span>
-        {isPattern && (
-          <span className="shrink-0 rounded bg-amber-500/15 px-1 text-[10px] text-amber-500 select-none">
-            likely
+        {built && (
+          <span
+            className={`shrink-0 rounded px-1 text-[10px] select-none ${
+              isGuess ? "bg-orange-500/15 text-orange-500" : "bg-amber-500/15 text-amber-500"
+            }`}
+          >
+            {isGuess ? "guess" : "likely"}
           </span>
         )}
       </div>

@@ -1,6 +1,6 @@
 use crate::db::schema::*;
 use crate::jobs::enrichment::{clean_email, clean_email_source, LeadEnrichment, PersonEnrichment};
-use rusqlite::{params, Connection, Result as SqliteResult};
+use rusqlite::{params, Connection, OptionalExtension, Result as SqliteResult};
 
 // ============================================================================
 // Lead Queries
@@ -416,6 +416,63 @@ pub fn delete_people(conn: &Connection, person_ids: &[i64]) -> SqliteResult<usiz
     )?;
 
     Ok(deleted)
+}
+
+// ============================================================================
+// Company Email Pattern
+// ============================================================================
+
+/// The email pattern found for a company and the real addresses that showed it
+pub fn get_lead_email_pattern(
+    conn: &Connection,
+    lead_id: i64,
+) -> SqliteResult<Option<(String, Vec<String>)>> {
+    let row: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT email_pattern, email_examples FROM leads WHERE id = ?1",
+            params![lead_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.and_then(|(pattern, examples)| {
+        let pattern = pattern.filter(|p| !p.trim().is_empty())?;
+        let examples = examples
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|e| clean_email(Some(e)))
+            .collect::<Vec<_>>();
+        (!examples.is_empty()).then_some((pattern, examples))
+    }))
+}
+
+pub fn set_lead_email_pattern(
+    conn: &Connection,
+    lead_id: i64,
+    pattern: &str,
+    examples: &[String],
+) -> SqliteResult<usize> {
+    conn.execute(
+        "UPDATE leads SET email_pattern = ?1, email_examples = ?2 WHERE id = ?3",
+        params![pattern, examples.join(","), lead_id],
+    )
+}
+
+/// (name, email) of the people at a company whose address research saw published
+pub fn published_colleague_emails(
+    conn: &Connection,
+    lead_id: i64,
+    except_person: i64,
+) -> SqliteResult<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT TRIM(first_name || ' ' || last_name), email FROM people
+         WHERE lead_id = ?1 AND id != ?2 AND email_source = 'published'
+           AND NULLIF(TRIM(email), '') IS NOT NULL
+         ORDER BY id",
+    )?;
+    let rows = stmt.query_map(params![lead_id, except_person], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    rows.collect()
 }
 
 // ============================================================================
@@ -1241,11 +1298,16 @@ pub fn enrich_person<C: std::ops::Deref<Target = Connection>>(
     person_id: i64,
     e: &PersonEnrichment,
 ) -> SqliteResult<usize> {
+    // A missing email is filled; one worked out from the company's pattern gives way to the
+    // address this search saw published. Anything else on file (the user's own) stays.
     conn.execute(
         "UPDATE people SET
-            email_source = CASE WHEN NULLIF(TRIM(email), '') IS NULL AND ?1 IS NOT NULL
+            email_source = CASE WHEN ?1 IS NOT NULL AND (NULLIF(TRIM(email), '') IS NULL
+                                     OR (email_source IN ('pattern', 'guess') AND ?7 = 'published'))
                                 THEN ?7 ELSE email_source END,
-            email = COALESCE(NULLIF(TRIM(email), ''), ?1),
+            email = CASE WHEN ?1 IS NOT NULL AND (NULLIF(TRIM(email), '') IS NULL
+                              OR (email_source IN ('pattern', 'guess') AND ?7 = 'published'))
+                         THEN ?1 ELSE email END,
             title = COALESCE(title, ?2),
             management_level = COALESCE(management_level, ?3),
             linkedin_url = COALESCE(linkedin_url, ?4),

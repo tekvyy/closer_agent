@@ -44,10 +44,22 @@ fn lenient_strings<'de, D: serde::Deserializer<'de>>(
 ) -> Result<Option<Vec<String>>, D::Error> {
     Ok(match serde_json::Value::deserialize(d)? {
         serde_json::Value::String(text) => Some(vec![text]),
+        // An example may come as {"name": "Jane Doe", "email": "jane.doe@acme.org"}, kept as
+        // "Jane Doe <jane.doe@acme.org>" so the name can be checked against the address
         serde_json::Value::Array(items) => Some(
             items
                 .into_iter()
-                .filter_map(|item| item.as_str().map(String::from))
+                .filter_map(|item| match item {
+                    serde_json::Value::String(text) => Some(text),
+                    serde_json::Value::Object(fields) => {
+                        let email = fields.get("email")?.as_str()?;
+                        Some(match fields.get("name").and_then(|n| n.as_str()) {
+                            Some(name) => format!("{name} <{email}>"),
+                            None => email.to_string(),
+                        })
+                    }
+                    _ => None,
+                })
                 .collect(),
         ),
         _ => None,
@@ -61,10 +73,31 @@ pub struct PersonEnrichment {
     pub email: Option<String>,
     /// "published" or "pattern"
     pub email_source: Option<String>,
+    /// How the company builds addresses, when this search worked it out
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub email_pattern: Option<String>,
+    /// Real published addresses of other people at the company that show the pattern
+    #[serde(default, deserialize_with = "lenient_strings")]
+    pub email_examples: Option<Vec<String>>,
+    /// The words around the address on the page, copied exactly
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub email_snippet: Option<String>,
     pub title: Option<String>,
     pub management_level: Option<String>,
     pub linkedin_url: Option<String>,
     pub year_joined: Option<i64>,
+}
+
+impl PersonEnrichment {
+    /// The company pattern this search reported, in the shape company research reports it
+    pub fn reported_pattern(&self) -> Option<LeadEnrichment> {
+        self.email_pattern.as_ref()?;
+        Some(LeadEnrichment {
+            email_pattern: self.email_pattern.clone(),
+            email_examples: self.email_examples.clone(),
+            ..LeadEnrichment::default()
+        })
+    }
 }
 
 /// An email address as research reported it, or None when it isn't one ("Not found",
@@ -153,5 +186,22 @@ mod tests {
         assert_eq!(clean_email(Some("jane@example.com (guessed)")), None);
         assert_eq!(clean_email(Some("a@b@example.com")), None);
         assert_eq!(clean_email(None), None);
+    }
+
+    #[test]
+    fn named_examples_keep_their_names() {
+        let parsed: super::PersonEnrichment = serde_json::from_str(
+            r#"{"emailExamples": [{"name": "Sam Lee", "email": "sam.lee@acme.org"},
+                                  {"email": "jo@acme.org"}, "al@acme.org", 3]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.email_examples,
+            Some(vec![
+                "Sam Lee <sam.lee@acme.org>".to_string(),
+                "jo@acme.org".to_string(),
+                "al@acme.org".to_string()
+            ])
+        );
     }
 }
